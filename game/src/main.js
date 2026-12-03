@@ -1,50 +1,38 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// Boot and the one loop. Input is read every frame, the ship is flown in fixed 1/60 s steps, and
+// the renderer paints the map, the HUD and whatever screen the run is on: title, play, win or lose.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// ?shot=title|play|win|lose stages a scene instead of running (used for the screenshots), paints
+// it twice and sets window.__shotReady. ?seed=N fixes the sky for every scene.
+import { SCREEN, STEP } from './config.js';
+import { createState, stepPlay, scanNow, spawnScan, centreCamera } from './state.js';
+import { visitSite } from './resources.js';
+import { addLog } from './log.js';
+import { distanceLy, siteNearPoint } from './planets.js';
+import { createInput } from './input.js';
+import { createRenderer } from './render.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
+const MAX_FRAME = 0.1;
 const params = new URLSearchParams(window.location.search);
 const shot = params.get('shot');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seed = Number.isInteger(seedParam) ? seedParam : 7;
 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
+const input = createInput(canvas);
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
+function announce(message) {
+  status.textContent = message;
 }
 
 function runShot(name) {
-  const scene = stageShot(name, world);
+  const state = stageShot(name, seed);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    state.clock += 0.016;
+    renderer.draw(state);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -53,81 +41,107 @@ function runShot(name) {
 }
 
 function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
+  let state = createState(seed, SCREEN.title);
   let accumulator = 0;
   let last = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
+  function startRun() {
+    state = createState(seed, SCREEN.play);
     accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    announce('Launched. Chart four sites, then wake the Relic of Orion.');
   }
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
+  function selectAt(click) {
+    const point = renderer.pick(click.x, click.y);
+    if (point === null) return;
+    const site = siteNearPoint(state.sites, point.x + state.camera.x, point.y + state.camera.y, 48);
+    if (site === null) return;
+    state.targetId = site.id;
+    announce(`Target set: ${site.name}, ${distanceLy(site, state.ship).toFixed(1)} light years.`);
+  }
+
+  function scan() {
+    const site = scanNow(state);
+    if (site === null) return;
+    const result = visitSite(state, site);
+    if (!result.ok) return;
+    spawnScan(state, site);
+    if (result.win) {
+      state.screen = SCREEN.win;
+      announce(`Relic recovered. ${state.resources.minerals} minerals and ${state.log.entries.length - 1} sites charted.`);
+    } else {
+      announce(result.text);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
   }
 
   function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+    const actions = input.take();
+    if (actions.restart) {
+      startRun();
+      return;
+    }
+    if (state.screen !== SCREEN.play) {
+      if (actions.scan || actions.click) startRun();
+      return;
+    }
+    if (actions.click) selectAt(actions.click);
+    if (actions.scan) scan();
+  }
+
+  function stepGame() {
+    const event = stepPlay(state, input.controls(), STEP);
+    if (event === 'lose') {
+      addLog(state.log, 'Adrift: no fuel, no signal.', 'warning', state.time);
+      state.screen = SCREEN.lose;
+      announce(`Signal lost after ${state.time.toFixed(0)} seconds.`);
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
+  function updateHover() {
+    const pointer = input.pointer();
+    let hover = null;
+    if (state.screen === SCREEN.play && pointer.inside) {
+      const point = renderer.pick(pointer.x, pointer.y);
+      if (point !== null) {
+        const site = siteNearPoint(state.sites, point.x + state.camera.x, point.y + state.camera.y, 42);
+        if (site !== null) hover = site.id;
+      }
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    state.hoverId = hover;
+    canvas.style.cursor = hover === null ? 'default' : 'pointer';
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const dt = Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
+    state.clock += dt;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+    if (state.screen === SCREEN.play) {
+      accumulator += dt;
+      while (accumulator >= STEP && state.screen === SCREEN.play) {
+        stepGame();
         accumulator -= STEP;
       }
+      centreCamera(state, false);
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+    updateHover();
+    renderer.draw(state);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Block Dodger. Press Space or click to start.');
+  announce("Orion's Wake. Press Space or click to launch.");
   requestAnimationFrame(frame);
+
+  // A read-only handle for the QA harness; the game itself never uses it.
+  if (params.get('debug') === '1') {
+    window.__orion = {
+      get state() {
+        return state;
+      },
+    };
+  }
 }
 
 if (shot) runShot(shot);
